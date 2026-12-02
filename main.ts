@@ -61,6 +61,24 @@ const MAX_ENTRIES = 4; // at most four core round trips in the window
 const FALLBACK_BAR = 1300; // buy once here if no dip qualified (guardrail: >= 1 trade)
 const IMPACT_MAX_BPS = 50n; // skip a dip whose all-in fill impact exceeds this
 
+// Volatility guard: the dip band widens when recent realized volatility is
+// extreme (see dipBand below).
+const VOL_BARS = 60; // realized-volatility lookback, in bars
+const VOL_CALM = 0.0015; // per-bar return stdev at or below this: calm tape
+const VOL_STORM = 0.004; // per-bar return stdev at or above this: full widening
+const DIP_WIDEN = 0.015; // extra dip depth the band allows at full storm vol
+
+// Late-window risk taper: the window this strategy is tuned on is the
+// 1,440-bar dev window FALLBACK_BAR already assumes. A core fill opened in
+// the last CORE_CUTOFF_BARS bars is force-sold at the last close before its
+// bounce can play out, so the core stops entering there; the grid sleeve,
+// which needs only a few bars per round trip, keeps trading but demands a
+// deeper dip over the last GRID_TAPER_BARS bars.
+const WINDOW_BARS = 1440; // bars in the window (dev: 1,440 one-minute bars)
+const CORE_CUTOFF_BARS = 30; // no new core entries in the final this-many bars
+const GRID_TAPER_BARS = 60; // the grid sleeve tightens over the final this-many
+const GRID_TAPER_DIP_MULT = 2.5; // grid dip-depth multiplier inside the taper
+
 // Grid parameters.
 const GRID_MEAN_BARS = 10; // the mean the grid scalps around
 const GRID_DIP = 0.001; // buy a close 0.10% under that mean, once it turns up
@@ -108,6 +126,47 @@ function recentHigh(): { high: number; age: number } | null {
     }
   }
   return { high, age: closes.length - 1 - at };
+}
+
+/**
+ * Realized volatility: the standard deviation of the last n per-bar simple
+ * returns of the closes. Null until at least n + 1 closes exist. Flat bars
+ * (this pool often prints the same close for minutes at a time) contribute
+ * zero returns, so a quiet stretch reads as calm even inside a loud day.
+ */
+function realizedVol(n: number): number | null {
+  if (closes.length < n + 1) return null;
+  const start = closes.length - n;
+  let mean = 0;
+  for (let i = start; i < closes.length; i++) mean += closes[i]! / closes[i - 1]! - 1;
+  mean /= n;
+  let sq = 0;
+  for (let i = start; i < closes.length; i++) {
+    const r = closes[i]! / closes[i - 1]! - 1 - mean;
+    sq += r * r;
+  }
+  return Math.sqrt(sq / n);
+}
+
+/**
+ * The dip band for this bar. On calm tape (realized vol at or under
+ * VOL_CALM) the fixed DIP_MIN..DIP_MAX band stands unchanged. As the last
+ * VOL_BARS of volatility climbs toward VOL_STORM the far edge widens by up
+ * to DIP_WIDEN: in a storm a 2.5% dip is ordinary noise, and the dips deep
+ * enough to bounce hard enough to clear an all-in round trip's costs sit
+ * further down. The near edge never moves, so shallow dips are never
+ * promoted into entries by volatility alone.
+ */
+function dipBand(): { min: number; max: number } {
+  const vol = realizedVol(VOL_BARS);
+  if (vol === null || vol <= VOL_CALM) return { min: DIP_MIN, max: DIP_MAX };
+  const t = Math.min(1, (vol - VOL_CALM) / (VOL_STORM - VOL_CALM));
+  return { min: DIP_MIN, max: DIP_MAX + t * DIP_WIDEN };
+}
+
+/** Bars left in the window, counting only bars this symbol actually printed. */
+function barsLeft(): number {
+  return WINDOW_BARS - closes.length;
 }
 
 /** Fill price implied by a position's cost when no fill was seen (defensive fallback). */
@@ -187,11 +246,15 @@ await runBars({
           return [{ side: 'buy', symbol, notional_quote_units: notional, max_slippage_bps: MAX_SLIPPAGE_BPS }];
         };
         if (entries === 0 && closes.length >= FALLBACK_BAR) return buy('trail');
-        if (closes.length >= HIGH_BARS + 1 && closes.length >= cooldownUntil) {
+        // Late-window taper: no new core entries in the final
+        // CORE_CUTOFF_BARS bars — an all-in fill there is force-sold at the
+        // last close before the bounce it was bought for can happen.
+        if (closes.length >= HIGH_BARS + 1 && closes.length >= cooldownUntil && barsLeft() > CORE_CUTOFF_BARS) {
           const rh = recentHigh();
           if (rh !== null && rh.age <= FRESH_BARS) {
             const dip = 1 - close / rh.high;
-            if (dip >= DIP_MIN && dip <= DIP_MAX) {
+            const band = dipBand();
+            if (dip >= band.min && dip <= band.max) {
               // Skip the dip when the pool is too thin for an all-in order:
               // the fill's own impact would eat the bounce. The fallback buy
               // above stays unguarded so the entry always makes its one trade.
@@ -211,7 +274,13 @@ await runBars({
     if (closes.length < gridCooldownUntil) return [];
     if (state.cash < GRID_NOTIONAL || state.cash < minNotional) return [];
     const gm = meanOfLast(GRID_MEAN_BARS);
-    if (gm === null || close > gm * (1 - GRID_DIP)) return [];
+    // Late-window taper: over the final GRID_TAPER_BARS bars a fresh grid
+    // fill has almost no room to reach its take-profit before the window
+    // sells everything at the last close, so the sleeve demands a dip
+    // GRID_TAPER_DIP_MULT times deeper — only the fattest dislocations are
+    // worth a forced exit. Outside the taper the dip is exactly GRID_DIP.
+    const gridDip = barsLeft() <= GRID_TAPER_BARS ? GRID_DIP * GRID_TAPER_DIP_MULT : GRID_DIP;
+    if (gm === null || close > gm * (1 - gridDip)) return [];
     // Turn confirmation: the dip must have stopped falling — this close back
     // above the previous one. Buying a dip that is still falling was what
     // bled on this kit's dev window (and on our 24h race bot before it).
